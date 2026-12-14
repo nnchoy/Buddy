@@ -37,3 +37,6 @@ desktop.ini
 bin/buddy-supervisor.py
 bin/fix-shortcut.vbs
 bin/legacy/
+
+# ---- 本地工作区私有笔记（绝不入库） ----
+.workbuddy/

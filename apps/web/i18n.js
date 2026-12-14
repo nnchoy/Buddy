@@ -9,7 +9,7 @@
 
   const DICT = {
     zh: {
-      'app.title': 'Buddy · 本地 AI 助手',
+      'app.title': 'Buddy · 个人语音助手',
 
       'ws.connecting': '连接中',
       'ws.connected': '已连接',
@@ -71,7 +71,7 @@
     },
 
     en: {
-      'app.title': 'Buddy · Local AI Assistant',
+      'app.title': 'Buddy · Personal Voice Assistant',
 
       'ws.connecting': 'Connecting',
       'ws.connected': 'Connected',
