@@ -1,0 +1,39 @@
+# ---- 本地数据，不入库 ----
+data/
+!data/.gitkeep
+
+# ---- 大文件与私有素材 ----
+# Whisper 模型 400MB+，自己下
+assets/models/
+# 音色克隆的参考音频属于个人声音，别跟着仓库走
+assets/voice/ref_*.wav
+
+# ---- 本机配置（含本机路径/个人偏好） ----
+config.yaml
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ---- 生成的快捷方式与图标 ----
+*.lnk
+
+# ---- 日志与临时文件 ----
+*.log
+*.log.*
+nul
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 本机专属的桌面胶水（路径绑死这台机器，不进公开仓库） ----
+bin/buddy-supervisor.py
+bin/fix-shortcut.vbs
+bin/legacy/

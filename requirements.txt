@@ -1,0 +1,12 @@
+# 运行时依赖 / runtime dependencies
+# 建议 Python 3.11+，本机实测 3.13
+aiohttp>=3.9,<4
+PyYAML>=6.0
+numpy>=1.26
+scipy>=1.11
+sounddevice>=0.4.6
+faster-whisper>=1.0
+edge-tts>=6.1
+
+# Windows 专属（全局热键、音频设备枚举、桌面快捷方式）
+pywin32>=306; sys_platform == "win32"

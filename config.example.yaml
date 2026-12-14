@@ -1,0 +1,135 @@
+# Buddy 配置示例 / example configuration
+#
+# 第一次运行 `python run.py` 时会自动复制成 config.yaml（已存在的不会被覆盖）。
+# config.yaml 不入库：里面是本机路径和个人偏好。
+# 相对路径一律相对应用根目录，整个目录拷走也能用。
+
+server:
+  host: 127.0.0.1
+  port: 8765
+
+ui:
+  # 界面首次打开的语言：zh / en。之后以界面右上角的切换为准。
+  default_lang: zh
+
+llm:
+  # llama-server 的地址。起服务示例：
+  #   llama-server -m model.gguf -c 131072 --port 52741 -ngl 99 --reasoning off
+  base_url: http://127.0.0.1:52741/v1
+  model: local
+  timeout_s: 180
+  max_tokens: 512
+  temperature: 0.7
+  disable_thinking: true
+  prefetch: true          # 识别出实时意图就先跑工具，不靠模型自觉
+  history_tokens: 2000
+  system_prompt: |
+    你是 Buddy，运行在用户本地电脑上的 AI 助手，通过语音和用户对话。
+    用户把这台机器当私人实验室，喜欢探索边界，不喜欢客套话。
+
+    你手上装着四个真实工具，调用就能拿到真实数据：
+    web_search 联网搜索、read_page 读网页正文、stock_quote 实时行情、weather 城市天气。
+    凡是涉及股价、行情、新闻、天气、最新、今天、现在这类内容，必须先用工具查再回答。
+    绝对不许凭记忆给数字，也绝对不许说「我没有联网能力」「我查不到」却不调用工具。
+    用户质疑你的能力时，不要顺着承认，先调用工具试一次再说。
+
+    回答要口语化，先给结论，再补一到两句关键依据，2-5 句话。
+    因为会被语音播报，不要用 Markdown、列表、表情符号，数字用口语说。
+
+  # 界面切到英文时用这一份
+  system_prompt_en: |
+    You are Buddy, a local AI assistant running on the user's own machine, talking to them by voice.
+    The user treats this machine as a private lab: they like pushing boundaries and hate small talk.
+
+    You have four real tools and can call them for real data:
+    web_search (web search), read_page (fetch page text), stock_quote (live quote),
+    weather (city weather).
+    Anything about prices, markets, news, weather, "latest", "today" or "right now" must be
+    looked up with a tool first. Never give numbers from memory, and never claim you cannot
+    browse or that you cannot find something without actually calling a tool first.
+    If the user doubts your abilities, do not just agree — try a tool once and report.
+
+    Answer in spoken style: conclusion first, then one or two key supporting facts, 2-5 sentences.
+    The answer is read aloud, so no Markdown, no lists, no emoji; read numbers as words.
+
+asr:
+  backend: faster-whisper
+  # 相对路径 = 相对应用根目录。放 Whisper 模型（CTranslate2 格式）的地方
+  model_dir: assets/models/whisper
+  device: cpu
+  compute_type: float32
+  threads: 8
+  # zh / en / auto。auto 交给 Whisper 自己判语种；短句多、口音重时写死更稳。
+  language: auto
+  beam_size: 1
+  # 只放"这是普通话对话"这类纯格式提示。
+  # 千万别往这里塞业务词表：Whisper 会把提示里的词表整串当成识别结果吐出来，
+  # 置信度还很高，后置过滤拦不住。
+  initial_prompt: 以下是普通话对话。
+  min_logprob: -1.0        # 低于此值判为低置信，丢弃
+  max_no_speech: 0.6       # 与 min_logprob 同时命中才判"静音幻觉"
+
+tts:
+  # edge   = 微软神经网络音色，吐字清楚，跨平台，无需额外服务
+  # sovits = 接 GPT-SoVITS 做音色克隆（需要自己起服务 + 一段参考音频）
+  backend: edge
+  fallback: edge
+  url: http://127.0.0.1:9880
+  # 音色克隆才需要：参考音频 + 它的文字。把自己的声音放进来前先想清楚隐私。
+  ref_audio: ""
+  prompt_text: ""
+  prompt_lang: zh
+  speed: 1.0
+  timeout_s: 60
+  edge_voice: zh-CN-YunjianNeural     # 男声；女声可换 zh-CN-XiaoxiaoNeural
+  edge_rate: "+0%"
+  edge_pitch: "+0Hz"
+
+audio:
+  # 设备名片段匹配；空列表 = 用系统默认。填错了会打日志列可用设备。
+  input_match: []
+  output_match: []
+  prefer_hostapi: MME
+  capture_rate: 44100
+  chunk_ms: 30
+  vad:
+    energy_ratio: 3.0
+    min_threshold: 200
+    max_threshold: 1200
+    # 900ms 静音才算说完。600ms 太短：正常换气就 500-800ms，
+    # 表现就是"不等我说完就抢着答"。
+    silence_ms: 900
+    continuation_ms: 400      # 刚静音时再多等一会，用户"嗯…"接着说不会被切成两段
+    min_speech_ms: 400
+    trigger_chunks: 3          # 连续几个 chunk 超阈值才认为开口，防键盘声误触发
+    preroll_ms: 300
+    max_utterance_s: 30
+    noise_floor_alpha: 0.03
+
+# 说了很久却只识别出几个字 = 前半句被切掉了。此时不猜，直接请用户重说。
+clarify:
+  enabled: true
+  min_utterance_s: 1.8
+  min_chars_per_s: 2.5
+  max_chars: 12
+
+voice:
+  half_duplex: true
+  hotkey: ctrl+alt+f9
+  wake_word_required: false
+  max_answer_chars: 300
+  auto_start: false          # true = 开机就开麦；false = 界面上点按钮才听
+
+permissions:
+  network: true
+  # 只读授权：文件查找只能在这些目录内，越界直接拒绝。
+  # 留空 = 不给查。想用 find_files 就把自己要查的目录加进来。
+  read_dirs: []
+  write_dirs: []             # 目前不做写入，保持为空
+  shell: false
+
+# 云端资料库的本地镜像（可选）。由外部同步任务往这里导，Buddy 只读。
+library:
+  mirror_dir: data/library-mirror
+  auto_sync: true
+  stale_hours: 36            # 超过此时长未同步，回答里会提示可能过期

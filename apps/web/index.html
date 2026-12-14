@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Buddy · 本地 AI 助手</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Buddy — a local-first AI assistant you can talk to.">
+<link rel="icon" href="/static/favicon.ico">
+<link rel="stylesheet" href="/static/style.css?v=0.2.0">
+</head>
+<body>
+<header>
+  <span class="logo">Buddy</span>
+  <span class="pill"><i class="dot on" id="wsDot"></i><span id="wsText" data-i18n="ws.connecting">连接中</span></span>
+  <span class="pill"><span data-i18n="top.voice">语音</span> <i class="dot" id="voiceDot"></i><span id="voiceText" data-i18n="voice.idle">未启动</span></span>
+  <span class="pill" id="modelPill" data-i18n="top.modelDash">模型 —</span>
+  <span style="flex:1"></span>
+
+  <div class="lang-switch" role="group" aria-label="Language">
+    <button type="button" data-lang="zh" class="active">中文</button>
+    <button type="button" data-lang="en">EN</button>
+  </div>
+
+  <button class="primary big" id="btnVoice" data-i18n="btn.voice.start">开始语音对话</button>
+  <button id="btnStop" class="danger"><span data-i18n="btn.stop">打断</span> <span style="opacity:.6">Ctrl+Alt+F9</span></button>
+  <button id="btnQuit" data-i18n-title="btn.quit.title" data-i18n="btn.quit">退出</button>
+</header>
+
+<main>
+  <div id="chat"></div>
+  <aside>
+    <h3 data-i18n="aside.status">运行状态</h3>
+    <div class="card" id="stateCard">
+      <div class="kv"><span data-i18n="kv.session">会话</span><span id="sessId">—</span></div>
+      <div class="kv"><span data-i18n="kv.voice">语音状态</span><span id="sVoice">—</span></div>
+      <div class="kv"><span data-i18n="kv.noise">噪声底</span><span id="sNoise">—</span></div>
+      <div class="kv"><span data-i18n="kv.tts">音频后端</span><span id="sTts">—</span></div>
+      <div class="kv"><span data-i18n="kv.plugins">插件数</span><span id="sPlugins">—</span></div>
+    </div>
+    <h3 data-i18n="aside.lastTurn">上一轮指标</h3>
+    <div class="card" id="metricsCard" style="font-family:ui-monospace,Consolas,monospace">
+      <div class="kv"><span data-i18n="kv.asr">ASR</span><span id="mAsr">—</span></div>
+      <div class="kv"><span data-i18n="kv.firstToken">首 token</span><span id="mTok">—</span></div>
+      <div class="kv"><span data-i18n="kv.firstAudio">首音频</span><span id="mAudio">—</span></div>
+      <div class="kv"><span data-i18n="kv.total">总耗时</span><span id="mTotal">—</span></div>
+    </div>
+    <h3 data-i18n="aside.plugins">插件</h3>
+    <div class="card" id="plugins"></div>
+    <h3 data-i18n="aside.events">事件流</h3>
+    <div class="card" id="events"></div>
+  </aside>
+</main>
+
+<footer>
+  <textarea id="input" data-i18n-ph="footer.placeholder" placeholder="说点什么，或按 Enter 发送（Shift+Enter 换行）"></textarea>
+  <button class="primary" id="btnSend" data-i18n="btn.send">发送</button>
+</footer>
+
+<script src="/static/i18n.js?v=0.2.0"></script>
+<script src="/static/app.js?v=0.2.0"></script>
+</body>
+</html>
