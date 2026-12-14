@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
 from datetime import datetime
@@ -29,7 +30,7 @@ from .store import Store
 
 logger = logging.getLogger("core.orchestrator")
 
-MAX_TOOL_ROUNDS = 3
+MAX_TOOL_ROUNDS = 4   # 模型常需要"找 → 读"两步；3 轮实测会让它在拿到路径后被迫停
 
 # ==================== 实时意图识别（确定性预取） ====================
 # 小模型（27B + 关思考）选工具的自觉性不足：问"股价多少"会查，问"分析一下腾讯控股"
@@ -80,13 +81,24 @@ _RE_LIBRARY_STOP = re.compile(
     r"关于|那个|那份|内容|里面|里|东西|我|的|吗|呢|啊|吧|了|请")
 
 _RE_FILE_FIND = re.compile(
-    r"(?:找|搜|查|翻)(?:一下|下|找|一找)?[^。？！,，]{0,10}(?:文件|文件夹|目录|附件)"
+    r"(?:找|搜|查|翻|打开|看看|看一下)(?:一下|下|找|一找)?[^。？！,，]{0,10}(?:文件|文件夹|目录|附件)"
     r"|(?:文件|文件夹|目录|附件)[^。？！,，]{0,8}(?:在哪|在哪个|在哪里|放哪|放到哪)")
+# 文本里出现一条盘符路径（含反斜杠或正斜杠），就当作"对某个具体路径的诉求"
+_RE_LOCAL_PATH = re.compile(r"[A-Za-z]:[\\/][^\s，。？！,;；、\"'`）)]*")
+_RE_OPEN_VERB = re.compile(r"打开|看看|看一下|看下|列出|列一下|列个|里面有什么|有什么|读一下|读读|内容")
 _RE_FILE_STOP = re.compile(
     r"我电脑上|电脑上|电脑里|电脑|我机器上|机器上|硬盘上|硬盘|本地|这边|那边|"
     r"帮我|帮忙|给我|查一下|查下|查询|查|找一下|找找|找|搜一下|搜搜|搜|看看|看下|"
     r"看一下|文件|文件夹|目录|附件|在哪|在哪个|在哪里|放哪|放到哪|"
+    # 下面这些是"哪一份/讲了什么"的口语成分，留着会污染关键词
+    # （"国际媒体Top3汇总今天那份" 里带"今天那"，字对覆盖率掉到 0.58 就漏了）
+    r"今天|昨天|前天|今早|昨晚|那份|这份|那篇|这篇|那个|这个|里面|里头|"
+    r"讲了什么|讲什么|说了什么|说什么|写了什么|写什么|内容|正文|主要|"
     r"一下|那个|这个|哪些|都有|的|了|吗|呢|啊|吧")
+# "某份文件里讲了什么" —— 这类问题要"找到 + 读内容"两步，交给模型分两轮必超限
+_RE_FILE_READ = re.compile(
+    r"(?:文件|文档|那份|这份|那篇|这篇|报告|汇总|总结|记录|日志)"
+    r"[^。？！,，]{0,10}(?:讲|说|写|内容是|正文|摘要|什么意思)")
 
 
 def _library_query(text: str) -> str:
@@ -97,8 +109,44 @@ def _library_query(text: str) -> str:
 
 def _file_query(text: str) -> str | None:
     cleaned = _RE_FILE_STOP.sub(" ", text)
-    cands = [c for c in re.findall(r"[\u4e00-\u9fa5A-Za-z0-9_.*\-]{2,20}", cleaned)]
+    # 字符类里保留 \ / :，否则一条完整路径会被切成碎片（"C:\Users\..." 只剩 "C"）
+    cands = [c for c in re.findall(r"[\u4e00-\u9fa5A-Za-z0-9_.*\-\\/:]{2,120}", cleaned)]
     return cands[0] if cands else None
+
+
+_RE_HIT_LINE = re.compile(r"^\s*\d+\.\s+(.+?)\s+\[(?:目录|\d)", re.M)
+_READABLE_SUFFIX = (".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv",
+                    ".log", ".srt", ".py", ".html", ".htm")
+
+
+def _first_path(find_result: str) -> str | None:
+    """从 find_files 的输出里取第一个可读文本文件的路径。
+
+    输出格式固定为 "1. <路径>  [19.8KB, 时间]"，所以不用再问模型要路径 ——
+    省一轮工具调用，就是省一次超限风险。
+    """
+    for m in _RE_HIT_LINE.finditer(find_result or ""):
+        p = m.group(1).strip()
+        if p.lower().endswith(_READABLE_SUFFIX):
+            return p
+    return None
+
+
+def _brief(text: str, limit: int = 120) -> str:
+    s = re.sub(r"\s+", " ", (text or "")).strip()
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def _args_brief(args: dict[str, Any]) -> str:
+    """把工具参数压成一行日志，路径原样保留（排查就靠它）。"""
+    try:
+        parts = []
+        for k, v in (args or {}).items():
+            s = str(v)
+            parts.append(f"{k}={s if len(s) <= 100 else s[:100] + '…'}")
+        return " ".join(parts) or "（无参数）"
+    except Exception:
+        return "（参数不可序列化）"
 
 
 def _now_line(lang: str = "zh") -> str:
@@ -416,6 +464,45 @@ class Orchestrator:
                 return self._wrap_prefetch("资料库检索结果", res)
             return ""
 
+        # 句子里带了具体路径：这是最明确的意图，直接按路径回答，不再让模型猜。
+        # 之前没有这一步，模型拿路径去 read_page 白试两轮直到超限（2026-12-14 实测）。
+        m_path = _RE_LOCAL_PATH.search(text)
+        if m_path:
+            raw_path = m_path.group(0).rstrip("\\/")
+            is_dir = os.path.isdir(raw_path)
+            if is_dir and _RE_OPEN_VERB.search(text):
+                res = await self._run_tool(task, turn, "list_dir",
+                                           {"path": raw_path, "limit": 40}, emit)
+                if res and "调用失败" not in res:
+                    return self._wrap_prefetch("目录列举结果", res)
+            elif os.path.isfile(raw_path):
+                res = await self._run_tool(task, turn, "read_local_file",
+                                           {"path": raw_path, "max_chars": 3000}, emit)
+                if res and "调用失败" not in res:
+                    return self._wrap_prefetch("本地文件内容", res)
+            elif is_dir:
+                res = await self._run_tool(task, turn, "list_dir",
+                                           {"path": raw_path, "limit": 40}, emit)
+                if res and "调用失败" not in res:
+                    return self._wrap_prefetch("目录列举结果", res)
+
+        # "某份文件里讲了什么"：一次把"找位置 → 读正文"都做完。
+        # 交给模型分两轮做，实测必定撞 MAX_TOOL_ROUNDS —— 它找到路径后没轮次读了，
+        # 只会再搜一遍，最后回一句"轮次超限"。
+        if _RE_FILE_READ.search(text):
+            name = _file_query(text)
+            if name and not _RE_LOCAL_PATH.search(name):
+                found = await self._run_tool(task, turn, "find_files",
+                                             {"query": name, "kind": "file",
+                                              "limit": 5}, emit)
+                hit = _first_path(found)
+                if hit:
+                    body = await self._run_tool(task, turn, "read_local_file",
+                                                {"path": hit, "max_chars": 2500}, emit)
+                    if body and "调用失败" not in body:
+                        return self._wrap_prefetch("本地文件位置与内容",
+                                                   found.strip() + "\n\n" + body)
+
         if _RE_FILE_FIND.search(text):
             name = _file_query(text)
             if name:
@@ -438,9 +525,14 @@ class Orchestrator:
                                 check_cancel=lambda: self._ensure_current(task, turn),
                                 permissions=self.permissions,
                                 extra={"metrics": task.metrics})
+            # 参数必须落日志：模型传错参数时（把本地路径塞给 read_page）没有痕迹，
+            # 只能靠猜。2026-12-14 排查"轮次超限"时就吃了这个亏。
+            logger.info("工具调用 %s %s", name, _args_brief(args))
             result = await self.registry.call(plugin_id, {"name": name, "args": args}, ctx,
                                               timeout_s=25)
-            return str(result.get("text") or "")[:4000]
+            text = str(result.get("text") or "")
+            logger.info("工具返回 %s：%s", name, _brief(text, 120))
+            return text[:4000]
         except TaskCancelled:
             raise
         except Exception as e:
@@ -454,6 +546,8 @@ class Orchestrator:
             "stock_quote": "tool.stock_quote",
             "weather": "tool.weather",
             "find_files": "tool.find_files",
+            "list_dir": "tool.list_dir",
+            "read_local_file": "tool.read_local_file",
             "library_search": "tool.library_search",
         }
         return mapping.get(name, self._tool_plugin)

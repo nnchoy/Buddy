@@ -12,9 +12,10 @@
 
 - **语音闭环**：麦克风 → VAD 断句 → Whisper 转写 → 本地 LLM → edge-tts 播报。
   断句等 900ms 静音，说到一半换气不会被抢话。
-- **四个真工具**：联网搜索、读网页正文、实时行情、城市天气。
+- **六个真工具**：联网搜索、读网页正文、实时行情、城市天气、列目录、读本地文件。
   涉及数字的问题先查再答，不靠模型记忆编。
-- **本机文件查找**（只读）：在 `config.yaml` 授权的目录里按名字找文件/文件夹，越界直接拒绝。
+- **本机文件访问**（只读）：在 `config.yaml` 授权的目录里按名字找文件、列目录、读文本正文，
+  也可以直接把一条路径丢给它；越界直接拒绝。
 - **资料库检索**：读同步到本地镜像的笔记/文档，答"我之前存的那份东西"。
 - **中英双语界面**：右上角一键切换，界面文案、日期格式、LLM 的 system prompt 一起切。
 - **随时打断**：`Ctrl+Alt+F9` 立刻停播 + 取消当前任务，旧的迟到结果一律丢弃。
@@ -117,7 +118,7 @@ core/             models(状态机) store(SQLite) events(总线) plugins(契约)
 adapters/         llm_llama  asr_whisper  tts_local  search_web
 audio/            设备匹配 采集 重采样 播放
 voice/loop.py     VAD 断句 → ASR → LLM → TTS → 播放，含打断
-plugins/builtin/  llm_local  tools(搜索/读页/行情/天气)  files  library  mock
+plugins/builtin/  llm_local  tools(搜索/读页/行情/天气)  files(查找/列目录/读文件)  library  mock
 apps/web/         index.html  style.css  i18n.js  app.js
 bin/              启动器、图标、快捷方式、资料库同步
 tests/            契约测试 + ASR 过滤/端点/查找 回归

@@ -82,7 +82,10 @@ def build_search_plugins() -> list[ToolPlugin]:
     def do_read(args: dict[str, Any]) -> str:
         url = (args.get("url") or "").strip()
         if not url.startswith("http"):
-            return "无效的网址。"
+            # 报错必须"指路"，否则模型拿同样的参数重试到轮次超限（实测过）。
+            return ("这不是网页地址，read_page 只能读 http(s) 页面。"
+                    "本地目录请用 list_dir(path=…)，本地文件用 "
+                    "read_local_file(path=…)，找文件名用 find_files。")
         return search_web.fetch_page(url, max_chars=2500)
 
     def do_stock(args: dict[str, Any]) -> str:

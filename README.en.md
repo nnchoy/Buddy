@@ -12,10 +12,10 @@ English · [中文](README.md)
 
 - **Full voice loop**: mic → VAD segmentation → Whisper → local LLM → edge-tts playback.
   It waits for 900 ms of silence, so breathing mid-sentence won't cut you off.
-- **Four real tools**: web search, page-text fetch, live quotes, city weather.
-  Anything numeric is looked up before answering instead of being recalled from memory.
-- **Local file lookup (read-only)**: find files and folders by name inside directories you
-  authorize in `config.yaml`; anything outside is refused.
+- **Six real tools**: web search, page-text fetch, live quotes, city weather, list a directory,
+  read a local file. Anything numeric is looked up before answering instead of being recalled.
+- **Local file access (read-only)**: find files by name, list a directory, or read text content
+  inside directories you authorize in `config.yaml` — or just paste a path; anything outside is refused.
 - **Library search**: query notes/documents mirrored locally, so "that thing I saved earlier" works.
 - **Bilingual UI**: one toggle in the top-right switches interface text, date format, and the
   LLM system prompt together.
@@ -123,7 +123,7 @@ core/             models (state machine) store (SQLite) events (bus) plugins (co
 adapters/         llm_llama  asr_whisper  tts_local  search_web
 audio/            device matching, capture, resample, playback
 voice/loop.py     VAD → ASR → LLM → TTS → playback, with barge-in
-plugins/builtin/  llm_local  tools (search/read/quotes/weather)  files  library  mock
+plugins/builtin/  llm_local  tools (search/read/quotes/weather)  files (find/list/read)  library  mock
 apps/web/         index.html  style.css  i18n.js  app.js
 bin/              launcher, icon, shortcut, library sync
 tests/            contract tests + ASR filter / endpoint / lookup regressions
