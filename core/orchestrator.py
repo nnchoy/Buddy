@@ -118,6 +118,36 @@ _RE_HIT_LINE = re.compile(r"^\s*\d+\.\s+(.+?)\s+\[(?:目录|\d)", re.M)
 _READABLE_SUFFIX = (".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv",
                     ".log", ".srt", ".py", ".html", ".htm")
 
+# ---- 本地意图路由用到的正则（2026-12-14 补） ----
+# 语音入口会在转写前面加"语音播报:"，不剥掉会污染关键词
+_RE_VOICE_PREFIX = re.compile(r"^\s*(?:语音播报|语音输入|语音|转写)\s*[:：]\s*")
+# "资料库/国际要事/xxx.md" 这种相对写法
+_RE_SLASH_PATH = re.compile(r"[\w\u4e00-\u9fa5._\-]+(?:[\\/][\w\u4e00-\u9fa5._\-]+){1,}")
+_RE_ACTION_CUE = re.compile(
+    r"打开|进入|列出|列一下|列个|看看|看一下|看下|里面|里头|内容|正文|讲了什么|说什么|"
+    r"写了什么|摘要|总结一下|念一下|读一下|读读|有没有|在不在|找得到|没找到|找不到|"
+    r"存在吗|在哪|文件|文档|目录|文件夹|附件")
+_RE_LEAD_VERB = re.compile(
+    r"^\s*(?:请|帮我|麻烦)?\s*(?:打开|进入|列出|列一下|列个|看看|看一下|看下|"
+    r"读一下|读读|念一下|搜一下|找一下|查一下)+")
+_RE_NAME_STOP = re.compile(
+    r"语音播报|语音输入|文件内容|文件里|文件夹|文件|文档|附件|目录|内容|正文|"
+    r"讲了什么|说什么|写了什么|什么意思|啥意思|摘要|总结|里面|里头|这个|那个|"
+    r"这份|那份|这篇|那篇|有没有|在不在|找得到|没找到|找不到|存在吗|在哪|"
+    r"今天|昨天|前天|今早|昨晚|资料库|知识库|镜像|都有|什么|哪些|多少|"
+    r"电脑|磁盘|硬盘|本机|请|帮我|麻烦|吗|呢|啊|吧|了|的")
+# "某份文件里讲了什么 / 文件内容" —— 要"找到 + 读内容"两步，交给模型分两轮必超限
+_RE_FILE_READ = re.compile(
+    r"(?:文件|文档|那份|这份|那篇|这篇|报告|汇总|总结|记录|日志)"
+    r"[^。？！,，]{0,10}(?:讲|说|写|内容是|正文|摘要|什么意思)")
+_PREFETCH_READ_CHARS = 4000   # 预取读一次就给足，别让模型翻页烧轮次
+
+
+def _first_entry(find_result: str) -> str | None:
+    """取 find_files 输出里的第一条命中（文件或目录都行）。"""
+    m = re.search(r"^\s*\d+\.\s+(.+?)\s+\[", find_result or "", re.M)
+    return m.group(1).strip() if m else None
+
 
 def _first_path(find_result: str) -> str | None:
     """从 find_files 的输出里取第一个可读文本文件的路径。
@@ -130,6 +160,35 @@ def _first_path(find_result: str) -> str | None:
         if p.lower().endswith(_READABLE_SUFFIX):
             return p
     return None
+
+
+def _specific_name(text: str) -> str | None:
+    """从口语里抠出"像具体文件名/目录名"的那个词。
+
+    "国际媒体Top3新闻汇总_2026-12-14 这个文件没找到吗" → "国际媒体Top3新闻汇总_2026-12-14"
+    宁可抠不出（返回 None 走别的分支），也不要把"电脑C盘"这种当成文件名去查。
+    """
+    t = _RE_VOICE_PREFIX.sub("", text or "")
+    t = _RE_LEAD_VERB.sub("", t)
+    t = _RE_NAME_STOP.sub(" ", t)
+    cands: list[str] = []
+    for tok in re.findall(r"[\u4e00-\u9fa5A-Za-z0-9][\u4e00-\u9fa5A-Za-z0-9_.\-]{2,60}", t):
+        tok = tok.strip("._- ")
+        if len(tok) < 3:
+            continue
+        if re.search(r"盘$|^我的$", tok):
+            continue
+        specific = (re.search(r"\d", tok) is not None
+                    or re.search(r"\.[A-Za-z0-9]{1,5}$", tok) is not None
+                    or "-" in tok or "_" in tok
+                    or len(re.findall(r"[\u4e00-\u9fa5]", tok)) >= 5
+                    or re.search(r"[A-Za-z]", tok) is not None)
+        if specific:
+            cands.append(tok)
+    if not cands:
+        return None
+    cands.sort(key=len, reverse=True)
+    return cands[0]
 
 
 def _brief(text: str, limit: int = 120) -> str:
@@ -455,62 +514,92 @@ class Orchestrator:
 
         为什么必须预取：关思考模式下小模型对"我的资料库里有什么"会给一段通用
         废话，既不查也不说查不到。这类问题答案必须来自真实索引，否则就是编。
+
+        2026-12-14 补：路由原先只认"盘符绝对路径"，于是
+        「资料库/国际要事/xxx 文件内容」「xxx 这个文件没找到吗」「进入library-mirror」
+        全部漏给模型 —— 它转去联网搜，再照着自己上一轮编的文件名接着编。
+        现在按 绝对路径 → 斜杠路径 → 具体名字 三级解析，命中就直接调工具。
         """
-        if _RE_LIBRARY.search(text):
-            query = _library_query(text)
+        raw = _RE_VOICE_PREFIX.sub("", text or "").strip()
+        if not raw:
+            return ""
+
+        # 1) 盘符绝对路径
+        m_path = _RE_LOCAL_PATH.search(raw)
+        if m_path:
+            p = m_path.group(0).rstrip("\\/")
+            if os.path.isdir(p):
+                res = await self._run_tool(task, turn, "list_dir",
+                                           {"path": p, "limit": 40}, emit)
+                if res and "调用失败" not in res:
+                    return self._wrap_prefetch("目录列举结果", res)
+            elif os.path.isfile(p):
+                res = await self._run_tool(task, turn, "read_local_file",
+                                           {"path": p, "max_chars": _PREFETCH_READ_CHARS}, emit)
+                if res and "调用失败" not in res:
+                    return self._wrap_prefetch("本地文件内容", res)
+
+        # 2) 斜杠相对路径："资料库/国际要事/国际媒体Top3新闻汇总_2026-12-13"
+        if "http" not in raw:
+            m_rel = _RE_SLASH_PATH.search(raw)
+            if m_rel:
+                tail = re.split(r"[\\/]+", m_rel.group(0).strip("\\/ "))[-1]
+                if len(tail) >= 3:
+                    out = await self._local_by_name(task, turn, tail, raw, emit)
+                    if out:
+                        return out
+
+        # 3) 具体名字 + 动作词（"xxx 这个文件没找到吗""进入 library-mirror"）
+        if _RE_ACTION_CUE.search(raw):
+            name = _specific_name(raw)
+            if name and len(name) >= 3:
+                out = await self._local_by_name(task, turn, name, raw, emit)
+                if out:
+                    return out
+
+        # 4) 资料库（放在名字解析之后：带具体文件名的问法应该先查文件）
+        if _RE_LIBRARY.search(raw):
+            query = _library_query(raw)
             res = await self._run_tool(task, turn, "library_search",
                                        {"query": query, "limit": 6}, emit)
             if res and "还是空的" not in res and "调用失败" not in res:
                 return self._wrap_prefetch("资料库检索结果", res)
             return ""
-
-        # 句子里带了具体路径：这是最明确的意图，直接按路径回答，不再让模型猜。
-        # 之前没有这一步，模型拿路径去 read_page 白试两轮直到超限（2026-12-14 实测）。
-        m_path = _RE_LOCAL_PATH.search(text)
-        if m_path:
-            raw_path = m_path.group(0).rstrip("\\/")
-            is_dir = os.path.isdir(raw_path)
-            if is_dir and _RE_OPEN_VERB.search(text):
-                res = await self._run_tool(task, turn, "list_dir",
-                                           {"path": raw_path, "limit": 40}, emit)
-                if res and "调用失败" not in res:
-                    return self._wrap_prefetch("目录列举结果", res)
-            elif os.path.isfile(raw_path):
-                res = await self._run_tool(task, turn, "read_local_file",
-                                           {"path": raw_path, "max_chars": 3000}, emit)
-                if res and "调用失败" not in res:
-                    return self._wrap_prefetch("本地文件内容", res)
-            elif is_dir:
-                res = await self._run_tool(task, turn, "list_dir",
-                                           {"path": raw_path, "limit": 40}, emit)
-                if res and "调用失败" not in res:
-                    return self._wrap_prefetch("目录列举结果", res)
-
-        # "某份文件里讲了什么"：一次把"找位置 → 读正文"都做完。
-        # 交给模型分两轮做，实测必定撞 MAX_TOOL_ROUNDS —— 它找到路径后没轮次读了，
-        # 只会再搜一遍，最后回一句"轮次超限"。
-        if _RE_FILE_READ.search(text):
-            name = _file_query(text)
-            if name and not _RE_LOCAL_PATH.search(name):
-                found = await self._run_tool(task, turn, "find_files",
-                                             {"query": name, "kind": "file",
-                                              "limit": 5}, emit)
-                hit = _first_path(found)
-                if hit:
-                    body = await self._run_tool(task, turn, "read_local_file",
-                                                {"path": hit, "max_chars": 2500}, emit)
-                    if body and "调用失败" not in body:
-                        return self._wrap_prefetch("本地文件位置与内容",
-                                                   found.strip() + "\n\n" + body)
-
-        if _RE_FILE_FIND.search(text):
-            name = _file_query(text)
-            if name:
-                res = await self._run_tool(task, turn, "find_files",
-                                           {"query": name, "limit": 12}, emit)
-                if res and "调用失败" not in res:
-                    return self._wrap_prefetch("本地文件查找结果", res)
         return ""
+
+    async def _local_by_name(self, task: Task, turn: Turn, name: str,
+                             text: str, emit) -> str:
+        """按名字查本地：先找位置，需要内容就顺手读掉。
+
+        一条链把"找到"和"读到"做完，模型只负责组织语言 —— 它的工具选择在关思考
+        模式下不可靠，两轮以上的工具链实测必撞 MAX_TOOL_ROUNDS。
+        """
+        found = await self._run_tool(task, turn, "find_files",
+                                     {"query": name, "limit": 5}, emit)
+        if not found or "调用失败" in found:
+            return ""
+        # 没命中就带着"最接近的"回去，明确禁止模型自己编一个文件名
+        if "没找到" in found:
+            return self._wrap_prefetch(
+                "本地查找结果（没有完全匹配，下面是相近的文件）", found)
+
+        want_read = bool(_RE_FILE_READ.search(text)) or bool(
+            re.search(r"内容|正文|念|读|摘要", text))
+        fpath = _first_path(found)
+        anyp = _first_entry(found)
+        if want_read and fpath:
+            body = await self._run_tool(task, turn, "read_local_file",
+                                        {"path": fpath, "max_chars": _PREFETCH_READ_CHARS},
+                                        emit)
+            if body and "调用失败" not in body:
+                return self._wrap_prefetch("本地文件位置与内容",
+                                           found.strip() + "\n\n" + body)
+        if anyp and os.path.isdir(anyp):
+            listing = await self._run_tool(task, turn, "list_dir",
+                                            {"path": anyp, "limit": 40}, emit)
+            if listing and "调用失败" not in listing:
+                return self._wrap_prefetch("目录列举结果", listing)
+        return self._wrap_prefetch("本地文件查找结果", found)
 
     @staticmethod
     def _wrap_prefetch(title: str, body: str) -> str:

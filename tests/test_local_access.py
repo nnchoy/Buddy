@@ -151,10 +151,39 @@ def test_read_local_file() -> None:
     case("越界文件被拒", "不在授权范围内" in r, r[:140])
 
 
+def test_near_miss_and_routing() -> None:
+    print("\n== 近名建议 / 意图解析 ==")
+    tmp = tempfile.mkdtemp(prefix="buddy_near_")
+    with open(os.path.join(tmp, "季度复盘报告_2026-11.md"), "w", encoding="utf-8") as f:
+        f.write("# 复盘\n\n十一月数据。")
+    p = FileFindPlugin()
+    ctx = ctx_for([tmp])
+
+    r = run(p, {"query": "季度复盘报告_2026-12"}, ctx)
+    case("0 命中时给最接近的", "最接近" in r and "季度复盘报告_2026-11.md" in r, r[:200])
+    case("近名结果带相似度", "相似" in r, r[:200])
+
+    from core import orchestrator as o
+    case("从口语里抠出完整文件名",
+         o._specific_name("国际媒体Top3新闻汇总_2026-12-14 这个文件没找到吗")
+         == "国际媒体Top3新闻汇总_2026-12-14")
+    case("口语杂质不影响文件名",
+         o._specific_name("国际媒体Top3汇总今天那份文件里讲了什么") == "国际媒体Top3汇总")
+    case("资料库泛指不放行成文件名", o._specific_name("资料库里都有什么") is None)
+    case("电脑C盘不当文件名", o._specific_name("打开电脑C盘") is None)
+    case("斜杠路径能取出末段",
+         o._RE_SLASH_PATH.search("资料库/国际要事/国际媒体Top3新闻汇总_2026-12-13")
+         .group(0).endswith("国际媒体Top3新闻汇总_2026-12-13"))
+    case("语音播报前缀会被剥掉",
+         o._specific_name("语音播报:国际媒体Top3新闻汇总_2026-12-13 内容")
+         == "国际媒体Top3新闻汇总_2026-12-13")
+
+
 def main() -> int:
     test_find_by_path()
     test_list_dir()
     test_read_local_file()
+    test_near_miss_and_routing()
     passed = sum(1 for _, ok, _ in results if ok)
     total = len(results)
     print(f"\n{passed}/{total} 通过")

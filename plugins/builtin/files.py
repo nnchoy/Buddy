@@ -154,6 +154,11 @@ def _match_name(basename_lower: str, pattern: str) -> tuple[bool, int]:
         return True, 2
     if p in basename_lower:
         return True, 1
+    # 日期/编号对不上就不是同一份：问"_2026-12"不能拿"_2026-11"顶上，
+    # 这说明"没找到"是事实，该给近名建议而不是硬凑一个答案。
+    digits_q = re.sub(r"\D", "", p)
+    if len(digits_q) >= 4 and digits_q not in re.sub(r"\D", "", basename_lower):
+        return False, 0
     # 中文词序不连续兜底：70% 相邻字对命中就算相关，排序上低于精确命中。
     if _bigram_hit_ratio(basename_lower, p) >= 0.7:
         return True, 1
@@ -304,6 +309,7 @@ class FileFindPlugin(BasePlugin):
         counter = [0]
         now = time.time()
         hits: list[tuple[int, float, str, bool, int]] = []
+        near: list[tuple[float, str]] = []   # 0 命中时留几个"最像的"，避免干巴巴一句没找到
 
         for r in scan_roots:
             if not os.path.isdir(r):
@@ -320,6 +326,11 @@ class FileFindPlugin(BasePlugin):
                 base = os.path.basename(path)
                 score = _match_tokens(base.lower(), tokens)
                 if score <= 0:
+                    if len(near) < 200:
+                        r = max((_bigram_hit_ratio(base.lower(), t) for t in tokens),
+                                default=0.0)
+                        if r >= 0.45:
+                            near.append((r, path))
                     continue
                 if exts and not is_dir:
                     if not base.lower().endswith(exts):
@@ -342,6 +353,19 @@ class FileFindPlugin(BasePlugin):
         truncated = counter[0] > _MAX_ENTRIES or time.time() > deadline
         if not hits:
             hint = "" if not truncated else "（目录太大，只扫了一部分）"
+            if near:
+                near.sort(key=lambda x: -x[0])
+                picked: list[tuple[float, str]] = []
+                for r, p_ in near:
+                    if all(p_ != q for _r, q in picked):
+                        picked.append((r, p_))
+                    if len(picked) >= 3:
+                        break
+                lines = [f"没找到完全匹配「{query}」的，最接近的是："]
+                for i, (r, p_) in enumerate(picked, 1):
+                    lines.append(f"{i}. {p_}（相似 {int(r * 100)}%）")
+                lines.append("其中某个就是你要的话直接用；都不像就换个关键词。")
+                return "\n".join(lines) + hint
             return f"没找到匹配「{query}」的文件或文件夹{hint}。换个关键词试试，或指定 root 缩小范围。"
 
         hits.sort(key=lambda h: (-h[0], -h[1]))
