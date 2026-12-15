@@ -24,9 +24,11 @@ instrumented enough that you can see *where* the milliseconds go.
 So the ask is specific. We are not looking for feature requests half as much as for people who
 want to tune the things that make a voice assistant feel alive:
 
-- **Turn-taking.** When is the user done speaking? We use 900 ms of silence plus a 400 ms
-  continuation grace and a self-calibrating threshold. It is better than it was; it is not solved.
-  Endpointing that adapts to speaking rate and room noise is the single biggest win available.
+- **Turn-taking.** When is the user done speaking? We use 900 ms of silence plus a 500 ms
+  continuation grace, trim trailing silence, wait briefly when the transcript looks unfinished
+  (trailing comma / connective), and yield instead of speaking if the mic picked up new speech
+  while we were thinking. It is better than it was; it is not solved. Endpointing that adapts to
+  speaking rate and room noise is the single biggest win available.
 - **Latency.** Whole-sentence TTS is why the first word arrives late. Chunked / streaming
   synthesis, or speculative pre-synthesis of the first clause, should get under 1 s.
 - **Streaming ASR.** Today it segments on pauses and transcribes after the fact. A real streaming
@@ -45,7 +47,8 @@ no build step, one HTML page. Benchmarks and honest negative results are as welc
 ## What already works
 
 - **Full voice loop**: microphone → VAD segmentation → Whisper → local LLM → edge-tts playback.
-  Waits for 900 ms of silence, so breathing mid-sentence will not cut you off.
+  Waits for 900 ms of silence (plus a continuation grace), trims the trailing silence before ASR,
+  and defers the answer if you start speaking again while it is thinking.
 - **Six real tools**: web search, page-text fetch, live stock quotes, city weather, list a
   directory, read a local file. Anything numeric is looked up before answering instead of recalled.
 - **Local file access (read-only)**: find files by name, list a directory, read text content inside
@@ -101,17 +104,28 @@ llama-server -m your-model.gguf -c 131072 --port 52741 -ngl 99 --reasoning off
 first, leaving the answer empty — which the user experiences as "it does not respond".
 vLLM / Ollama / LM Studio work too, as long as they expose `/v1/chat/completions`; point
 `config.yaml::llm.base_url` at them. Expect the demo to be rough on small models: a 7B-class
-model will misroute tools noticeably more often than the 27B model this was tuned against.
+model will misroute tools noticeably more often than the larger model this was tuned against.
 
 ### 3. Drop in a Whisper model
 
 ```bash
-# CTranslate2 format, e.g. small: ~460 MB
-huggingface-cli download Systran/faster-whisper-small --local-dir assets/models/whisper
+# CTranslate2 format. small ~460 MB (CPU-friendly) / large-v3 ~3.1 GB (much more accurate on
+# Chinese homophones, needs a GPU for low latency)
+huggingface-cli download Systran/faster-whisper-small     --local-dir assets/models/whisper
+huggingface-cli download Systran/faster-whisper-large-v3  --local-dir assets/models/whisper-large-v3
 ```
 
 Models are not in the repo (`.gitignore` excludes them); the path comes from
 `config.yaml::asr.model_dir`.
+
+- **CPU (default in the example config):** `device: cpu`, `compute_type: float32` (or `int8`).
+- **GPU:** `device: cuda`, `compute_type: float16`. ctranslate2 needs CUDA 12's
+  `cublas64_12.dll`; on Windows install `nvidia-cublas-cu12` / `nvidia-cuda-runtime-cu12`
+  (their wheels live under `site-packages/nvidia/*/bin`). The adapter copies those DLLs next to
+  `ctranslate2` at startup and warms the GPU up once, so the first utterance is not slow.
+  On an RTX 5090, large-v3 transcribes a 5–6 s utterance in ~0.3–0.5 s.
+- **Proper nouns:** put terms in `asr.hotwords` (a YAML list). Unlike `initial_prompt`,
+  hotwords are not echoed back as a transcript.
 
 ### 4. Run
 
@@ -170,14 +184,21 @@ data/             runtime: buddy.db, events.jsonl, logs/ (all ignored)
 ## Lessons baked into the code (also in the config comments — do not undo them)
 
 1. **VAD silence 600 ms → 900 ms.** Normal breathing leaves 500–800 ms gaps; 600 ms splits one
-   sentence into two, which users experience as "it answers before I finish". Plus a 400 ms
-   continuation grace and `trigger_chunks: 3` so keyboard clicks do not open the mic.
+   sentence into two, which users experience as "it answers before I finish". Plus a 500 ms
+   continuation grace, `preroll_ms: 600` and `trigger_chunks: 3` so keyboard clicks do not open
+   the mic. If the transcript still looks unfinished (trailing comma, dangling "然后/就是/因为",
+   or a long line with no sentence-final punctuation), wait `followup.wait_ms` briefly and
+   re-transcribe the merged audio if the user continues. Before the first TTS chunk, check the
+   mic queue: if the user is talking again, yield the turn instead of speaking over them.
 2. **Never put a vocabulary list in `asr.initial_prompt`.** Whisper will happily emit the whole
-   list as the transcript with high confidence, and post-filtering cannot catch it. Proper nouns
-   are handled by code filters (boilerplate phrases, implausible chars/s, repeated 4-char spans,
-   low character uniqueness).
-3. **Do not guess on truncated audio.** ≥1.8 s of speech yielding ≤12 characters at <2.5 char/s
-   asks the user to repeat instead of inventing a sentence.
+   list as the transcript with high confidence, and post-filtering cannot catch it. Put proper
+   nouns in `asr.hotwords` instead; boilerplate phrases, implausible chars/s, repeated 4-char
+   spans and low character uniqueness stay filtered in code.
+3. **Do not guess on truncated audio.** Judge duration by the *voiced span*, not by audio length:
+   the captured buffer used to include ~1.3 s of trailing silence, diluting the char/s rate and
+   falsely asking to repeat on ~13% of normal utterances. Now only `tail_keep_ms` of silence is
+   kept, and clarify triggers only for unfinished text where the voiced span is ≥1.8 s yet
+   ≤12 characters at <2.5 char/s.
 4. **Self-calibrating threshold.** Sample 1.5 s of room tone at startup;
    threshold = `clamp(noise × 3, 200, 1200)`. Hard-coded thresholds break on the next machine.
 5. **Match devices by name, not index.** Indices drift (1→8→18→20); match name fragments instead.
@@ -196,8 +217,8 @@ data/             runtime: buddy.db, events.jsonl, logs/ (all ignored)
 
 - ASR is pseudo-streaming: it segments on pauses, no word-by-word captioning. A `sherpa-onnx`
   adapter can fix that without touching the core.
-- First-audio latency is ~2.5–3.3 s (whole-sentence TTS is the main cost). Chunked synthesis
-  should bring it under 1 s.
+- First-audio latency is ~2.5–3.3 s (whole-sentence TTS is the main cost; ASR itself is
+  0.3–0.5 s on GPU). Chunked synthesis should bring it under 1 s.
 - Half-duplex: speaker output feeds back into the mic, so the mic is muted during playback. No AEC,
   therefore no voice interruption.
 - Long conversations are truncated by character count; no summarization yet.

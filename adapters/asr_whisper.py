@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
 from typing import Any, Callable
@@ -18,6 +19,78 @@ from typing import Any, Callable
 import numpy as np
 
 logger = logging.getLogger("adapters.asr")
+
+
+def _normalize_hotwords(raw: Any) -> str | None:
+    """hotwords 统一成一段提示文本。与 initial_prompt 不同，hotwords 不会
+    被 Whisper 当成上文复读，适合放专有名词/术语（2026-12-14 实测有效）。"""
+    if not raw:
+        return None
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw if str(x).strip()]
+        return "，".join(parts) if parts else None
+    s = str(raw).strip()
+    return s or None
+
+
+def _cuda_dll_dirs() -> list[str]:
+    """列出 site-packages 下 nvidia 分发的 CUDA 12 运行库目录（Windows）。"""
+    import site
+    import sys
+    roots: list[str] = []
+    try:
+        roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    roots.append(os.path.join(sys.prefix, "Lib", "site-packages"))
+    roots.extend(p for p in sys.path if p.endswith("site-packages"))
+    dirs: list[str] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root or root in seen:
+            continue
+        seen.add(root)
+        for pkg in ("cublas", "cuda_runtime", "cudnn"):
+            for sub in ("bin", "lib"):
+                d = os.path.normpath(os.path.join(root, "nvidia", pkg, sub))
+                if os.path.isdir(d) and d not in dirs:
+                    dirs.append(d)
+    return dirs
+
+
+def _register_cuda_dlls() -> list[str]:
+    """让 ctranslate2 找到 CUDA 12 运行库（Windows）。
+
+    nvidia-*-cu12 的 wheel 把 DLL 装在 site-packages/nvidia/<pkg>/bin 下；
+    实测只加 PATH / add_dll_directory 时 ctranslate2 仍报
+    "cublas64_12.dll is not found"，把它需要的 DLL 复制到 ctranslate2 包目录
+    （它本来就自带 cudnn64_9.dll）才稳定。必须在导入 faster_whisper 之前调用。
+    """
+    dirs = _cuda_dll_dirs()
+    for d in dirs:
+        try:
+            os.add_dll_directory(d)
+        except Exception:
+            pass
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    try:
+        import importlib.util
+        import shutil
+        spec = importlib.util.find_spec("ctranslate2")
+        if spec and spec.origin:
+            target = os.path.dirname(spec.origin)
+            for name in ("cublas64_12.dll", "cublasLt64_12.dll", "cudart64_12.dll"):
+                dest = os.path.join(target, name)
+                if os.path.exists(dest):
+                    continue
+                for d in dirs:
+                    src = os.path.join(d, name)
+                    if os.path.isfile(src):
+                        shutil.copy2(src, dest)
+                        break
+    except Exception as e:      # 只读目录等场景：保持原样，让加载失败信息自己浮出来
+        logger.debug("CUDA DLL 复制跳过: %s", e)
+    return dirs
 
 
 class WhisperAdapter:
@@ -33,6 +106,7 @@ class WhisperAdapter:
         self.language = None if _lang in ("auto", "", "none", "null") else _lang
         self.beam_size = int(cfg.get("beam_size", 1))
         self.initial_prompt = cfg.get("initial_prompt") or None
+        self.hotwords = _normalize_hotwords(cfg.get("hotwords"))
         self.min_logprob = float(cfg.get("min_logprob", -1.0))
         self.max_no_speech = float(cfg.get("max_no_speech", 0.6))
         self._model = None
@@ -40,13 +114,31 @@ class WhisperAdapter:
 
     # ---------- 加载 ----------
     def _load_sync(self):
+        if str(self.device).startswith("cuda"):
+            dirs = _register_cuda_dlls()
+            logger.info("CUDA 运行库目录: %s", dirs or "（未找到 nvidia 包）")
         from faster_whisper import WhisperModel
         t0 = time.time()
         model = WhisperModel(self.model_dir, device=self.device,
                              compute_type=self.compute_type,
                              cpu_threads=self.threads, num_workers=1)
-        logger.info("Whisper 加载完成 %.2fs (%s/%s)", time.time() - t0,
-                    self.device, self.compute_type)
+        load_s = time.time() - t0
+        # GPU 首次推理要装载算子（实测约 5s），放在启动预热里做掉，
+        # 不然用户第一句话会被白白拖慢。
+        if str(self.device).startswith("cuda"):
+            try:
+                tw = time.time()
+                segs, _ = model.transcribe(np.zeros(16000, dtype=np.float32),
+                                           language=self.language, beam_size=1,
+                                           without_timestamps=True, vad_filter=False)
+                for _ in segs:
+                    pass
+                logger.info("Whisper GPU 预热 %.2fs", time.time() - tw)
+            except Exception as e:
+                logger.debug("Whisper 预热跳过: %s", e)
+        logger.info("Whisper 加载完成 %.2fs (%s/%s) hotwords=%s",
+                    load_s, self.device, self.compute_type,
+                    self.hotwords or "无")
         return model
 
     async def ensure_loaded(self):
@@ -66,8 +158,7 @@ class WhisperAdapter:
     # ---------- 识别 ----------
     def _transcribe_sync(self, audio: np.ndarray) -> dict[str, Any]:
         assert self._model is not None
-        segments, _info = self._model.transcribe(
-            audio,
+        kwargs: dict[str, Any] = dict(
             language=self.language,
             beam_size=self.beam_size,
             condition_on_previous_text=False,   # 关了才不会把上一句当上下文幻觉复读
@@ -75,6 +166,9 @@ class WhisperAdapter:
             initial_prompt=self.initial_prompt,
             without_timestamps=True,
         )
+        if self.hotwords:
+            kwargs["hotwords"] = self.hotwords
+        segments, _info = self._model.transcribe(audio, **kwargs)
         text = ""
         worst_logprob = 0.0
         max_no_speech = 0.0

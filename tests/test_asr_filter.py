@@ -11,7 +11,8 @@ import sys
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE)
 
-from adapters.asr_whisper import _hallucination_reason   # noqa: E402
+from adapters.asr_whisper import _hallucination_reason, _normalize_hotwords   # noqa: E402
+from voice.loop import _looks_incomplete, _should_clarify   # noqa: E402
 
 OK = "\033[32mok\033[0m"
 NO = "\033[31mFAIL\033[0m"
@@ -50,26 +51,53 @@ def main() -> int:
         print(f"  [{OK if ok else NO}] {desc}: 判定={got or '放行'}")
         passed += 1 if ok else 0
 
-    # 截断判定（与 voice/loop.py 的规则保持一致）
-    def is_truncated(text: str, dur: float) -> bool:
-        compact = re.sub(r"[\s，。！？,.!?；;：:、]", "", text)
-        return (dur >= 1.8 and len(compact) <= 12
-                and len(compact) / max(dur, 0.1) < 2.5)
-
+    # 截断判定直接调产品函数（以前这里抄了一份规则，容易和代码漂移）
     TRUNC = [
-        ("极端截断「以才可以。」", "以才可以。", 2.0, True),
-        ("实测样本「怎么样才可以。」语速正常，交给续说机制处理", "怎么样才可以。", 1.8, False),
-        ("正常一句", "帮我看下北京明天的天气", 2.2, False),
+        ("极端截断「文件」说了 2.5s", "文件", 2.5, True),
+        ("实测样本「继续播报。」有效语音 1.2s，不应误报", "继续播报。", 1.2, False),
+        ("句号收尾的短句不判截断", "继续播报。", 2.0, False),
+        ("正常一句", "帮我看下北京明天的天气。", 2.2, False),
         ("很短但正常", "好", 0.6, False),
         ("长句慢说也不算截断", "我 觉得 这 个 事情 我们 还是 再 想想 吧", 4.0, False),
     ]
     for desc, text, dur, expect in TRUNC:
-        got = is_truncated(text, dur)
+        got = _should_clarify(text, dur)
         ok = got == expect
         print(f"  [{OK if ok else NO}] 截断判定 {desc}: {got}")
         passed += 1 if ok else 0
 
-    total = len(CASES) + len(TRUNC)
+    # 语义续说：哪些 ASR 结果看起来"没说完"
+    INCOMPLETE = [
+        ("逗号结尾", "帮我查一下腾讯控股，", True),
+        ("吊在连接词上", "然后", True),
+        ("长句无句末标点", "检查C旁文件加下面分享给你的这个", True),
+        ("省略号", "我想说的是……", True),
+        ("句号收尾", "打开电脑C盘。", False),
+        ("问号收尾", "现在黄金多少钱？", False),
+        ("短命令无标点", "继续播报", False),
+        ("英文完整句", "What is the weather today?", False),
+        ("空文本", "", False),
+    ]
+    for desc, text, expect in INCOMPLETE:
+        got = _looks_incomplete(text)
+        ok = got == expect
+        print(f"  [{OK if ok else NO}] 续说判定 {desc}: {got}")
+        passed += 1 if ok else 0
+
+    # hotwords 归一化（列表/字符串/空）
+    HW = [
+        ("列表拼成一段", ["黄金", "每盎司", "现货"], "黄金，每盎司，现货"),
+        ("单个字符串原样", "黄金 每盎司", "黄金 每盎司"),
+        ("空列表为 None", [], None),
+        ("空白为 None", "   ", None),
+    ]
+    for desc, raw, expect in HW:
+        got = _normalize_hotwords(raw)
+        ok = got == expect
+        print(f"  [{OK if ok else NO}] hotwords {desc}: {got!r}")
+        passed += 1 if ok else 0
+
+    total = len(CASES) + len(TRUNC) + len(INCOMPLETE) + len(HW)
     print(f"\n{passed}/{total} 项通过")
     return 0 if passed == total else 1
 

@@ -105,31 +105,49 @@ def case(name: str, script: list[int], expect_s: float, tol: float = 0.35) -> bo
 def main() -> int:
     noise, speech = 30, 1800
     results = []
-    # 捕获音频里含 300ms preroll + 收尾的 900ms 静音，所以期望值按 300+语音+900 算
+    # 捕获音频 = 前置缓冲 + 语音（含句内停顿）+ tail_keep_ms(250→8 块=240ms) 收尾
+    TAIL = 240
 
     # 1) 一句话里换了两次气（700ms），应该合成一整句（旧阈值 600ms 会切成三段）
     script = ([noise] * frames(600)
               + [speech] * frames(1200) + [noise] * frames(700)
               + [speech] * frames(900) + [noise] * frames(700)
               + [speech] * frames(600) + [noise] * frames(2500))
-    results.append(case("句内两次换气(700ms)不切断", script, (300 + 1200 + 700 + 900 + 700 + 600 + 900 + 400) / 1000))
+    results.append(case("句内两次换气(700ms)不切断", script, (300 + 1200 + 700 + 900 + 700 + 600 + TAIL) / 1000))
 
-    # 2) 说完后长静音，应在约 900ms 处收尾，不多收
+    # 2) 说完后长静音：裁掉尾巴，只留 240ms（旧的 1.3s 静音全送进 ASR → 时长稀释误判）
     script = ([noise] * frames(300)
               + [speech] * frames(900) + [noise] * frames(3000))
-    results.append(case("说完即收尾", script, (300 + 900 + 900 + 400) / 1000))
+    results.append(case("说完即收尾且裁掉尾静音", script, (300 + 900 + TAIL) / 1000))
+
+    # 2b) 有效语音跨度要单独记：1.2s 说话 + 长尾静音 → span≈1.2s（截断判定用它）
+    loop = make_loop([noise] * frames(300) + [speech] * frames(1200) + [noise] * frames(3000))
+    audio = capture(loop)
+    ok = audio is not None and abs(loop._last_span_s - 1.2) <= 0.06
+    print(f"  [{'ok' if ok else 'FAIL'}] 有效语音跨度≈1.20s（不把尾静音算进去）: {getattr(loop, '_last_span_s', 0):.2f}s")
+    results.append(ok)
 
     # 3) 真的分两次说（中间停了 2 秒），第一次只应捕获第一句
     script = ([noise] * frames(300)
               + [speech] * frames(900) + [noise] * frames(2000)
               + [speech] * frames(900) + [noise] * frames(3000))
-    results.append(case("两句之间有长停顿时按句切", script, (300 + 900 + 900 + 400) / 1000))
+    results.append(case("两句之间有长停顿时按句切", script, (300 + 900 + TAIL) / 1000))
 
-    # 3c) 用户停 1 秒后接着说（续说宽限窗口内）：应合并成一句，不是两句
+    # 3c) 用户停约 1 秒后接着说（续说宽限窗口内）：应合并成一句，不是两句
     script = ([noise] * frames(300)
               + [speech] * frames(900) + [noise] * frames(1050)
               + [speech] * frames(600) + [noise] * frames(2500))
-    results.append(case("停 1 秒后接着说 → 合并为一句", script, (300 + 900 + 1050 + 600 + 900 + 400) / 1000, tol=0.6))
+    results.append(case("停 1 秒后接着说 → 合并为一句", script, (300 + 900 + 1050 + 600 + TAIL) / 1000, tol=0.6))
+
+    # 3d) 语义续说的"等开口"模式：纯噪声窗口内没开口，按时返回 None（不永久阻塞）
+    loop = make_loop([noise] * frames(3000))
+    import time as _t
+    t0 = _t.monotonic()
+    got = asyncio.run(loop._capture_utterance(wait_trigger_ms=200))
+    dt = _t.monotonic() - t0
+    ok = got is None and dt < 1.5
+    print(f"  [{'ok' if ok else 'FAIL'}] 续说等待窗口内没人说话 → 返回 None（{dt:.2f}s）")
+    results.append(ok)
 
     # 3b) 对照：旧的 600ms 阈值遇同样输入会提前切断（证明这版测试确实覆盖了原 bug）
     loop600 = make_loop(script, silence_ms=600)
@@ -154,6 +172,20 @@ def main() -> int:
     audio = capture(loop)
     ok = audio is None
     print(f"  [{'ok' if ok else 'FAIL'}] 短促噪声被丢弃（min_speech_ms）")
+    results.append(ok)
+
+    # 6) 播报前"用户是否又在说"的队列检查（不消费队列）
+    from audio.io import MicCapture
+    mc = MicCapture([], rate=44100, chunk_ms=30)
+    mc._queue = asyncio.Queue(maxsize=64)
+    quiet = np.zeros(FRAME, dtype=np.int16)
+    loud = (np.random.default_rng(0).normal(0, 900, FRAME)
+            .clip(-32768, 32767).astype(np.int16))
+    for f in [quiet] * 5 + [loud] * 3 + [quiet] * 4 + [loud] * 1:
+        mc._queue.put_nowait(f)
+    got = mc.pending_voiced_chunks(200)
+    ok = got == 3 and mc._queue.qsize() == 13
+    print(f"  [{'ok' if ok else 'FAIL'}] 队列内最长连续有声块=3 且不消费队列: {got}, 剩余{mc._queue.qsize()}")
     results.append(ok)
 
     print(f"\n{sum(results)}/{len(results)} 项通过")

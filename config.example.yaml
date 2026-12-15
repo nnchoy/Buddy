@@ -55,16 +55,21 @@ llm:
 asr:
   backend: faster-whisper
   # 相对路径 = 相对应用根目录。放 Whisper 模型（CTranslate2 格式）的地方
+  # 模型越准越吃硬件：small 可跑 CPU，large-v3 建议 CUDA GPU。
+  # faster-whisper 格式模型可从 HuggingFace / ModelScope 下载
+  #（例如 Systran/faster-whisper-large-v3）。
   model_dir: assets/models/whisper
-  device: cpu
-  compute_type: float32
+  device: cpu            # cuda = 用 GPU（需要 CUDA 12 运行库，如 cublas64_12.dll）
+  compute_type: float32  # cuda 建议 float16；cpu 可用 float32 / int8
   threads: 8
   # zh / en / auto。auto 交给 Whisper 自己判语种；短句多、口音重时写死更稳。
   language: auto
   beam_size: 1
+  # 专有名词/术语（hotwords）。它不会被当成上文复读，适合放人名、产品名、行业术语。
+  hotwords: []
   # 只放"这是普通话对话"这类纯格式提示。
   # 千万别往这里塞业务词表：Whisper 会把提示里的词表整串当成识别结果吐出来，
-  # 置信度还很高，后置过滤拦不住。
+  # 置信度还很高，后置过滤拦不住。专有词交给上面的 hotwords。
   initial_prompt: 以下是普通话对话。
   min_logprob: -1.0        # 低于此值判为低置信，丢弃
   max_no_speech: 0.6       # 与 min_logprob 同时命中才判"静音幻觉"
@@ -99,19 +104,33 @@ audio:
     # 900ms 静音才算说完。600ms 太短：正常换气就 500-800ms，
     # 表现就是"不等我说完就抢着答"。
     silence_ms: 900
-    continuation_ms: 400      # 刚静音时再多等一会，用户"嗯…"接着说不会被切成两段
+    continuation_ms: 500      # 刚静音时再多等一会，用户"嗯…"接着说不会被切成两段
     min_speech_ms: 400
     trigger_chunks: 3          # 连续几个 chunk 超阈值才认为开口，防键盘声误触发
-    preroll_ms: 300
+    preroll_ms: 600            # 起句轻音/气声留给前置缓冲，太短会丢开头
+    tail_keep_ms: 250          # 送 ASR 前只保留这么多尾部静音（旧的 1.3s 全塞会误判截断）
     max_utterance_s: 30
     noise_floor_alpha: 0.03
 
 # 说了很久却只识别出几个字 = 前半句被切掉了。此时不猜，直接请用户重说。
 clarify:
   enabled: true
-  min_utterance_s: 1.8
+  min_utterance_s: 1.8       # 按"有效语音跨度"算，不含尾部静音
   min_chars_per_s: 2.5
   max_chars: 12
+
+# 语义续说：ASR 结果看着像半句（逗号结尾、"然后/就是/因为…"吊尾、长句无句末标点）时
+# 不抢着答，先安静等一小段；用户接着说就拼接重识别。
+followup:
+  enabled: true
+  wait_ms: 1200              # 等用户继续说的最长空窗
+  min_chars: 8               # "无句末标点"这种弱信号的最短字数
+
+# 说了话却被 ASR 过滤（短噪声/幻觉/空文本）时给一句口头提示，带冷却防止连续抢话
+feedback:
+  enabled: true
+  min_speech_s: 0.8
+  cooldown_s: 6.0
 
 voice:
   half_duplex: true

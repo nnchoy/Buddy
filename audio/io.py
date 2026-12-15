@@ -111,8 +111,13 @@ class MicCapture:
     def _enqueue(self, data: np.ndarray) -> None:
         assert self._queue is not None
         if self._queue.full():
+            # 丢弃最旧的一帧而不是最新的：思考/合成期间没有消费者，队列满时
+            # 用户刚说的话必须留在队尾（播报前要靠它判断"别抢话"）。
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
             self._dropped += 1
-            return
         self._queue.put_nowait(data)
 
     async def read(self, timeout: float = 0.5) -> np.ndarray | None:
@@ -130,6 +135,31 @@ class MicCapture:
                 self._queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+
+    def pending_voiced_chunks(self, threshold: float) -> int:
+        """队列里待处理帧中，最长连续超过阈值的块数。
+
+        用于"准备播报前先看用户是不是又在说话"：如果在说就让出本轮，
+        别抢话；帧留在队列里给下一次采集接着用。
+        """
+        if self._queue is None:
+            return 0
+        try:
+            frames = list(self._queue._queue)     # 只读快照，不消费
+        except Exception:
+            return 0
+        best = run = 0
+        for frame in frames:
+            try:
+                rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
+            except Exception:
+                continue
+            if rms > threshold:
+                run += 1
+                best = max(best, run)
+            else:
+                run = 0
+        return best
 
     def set_muted(self, muted: bool) -> None:
         """半双工核心：播放期间不把帧送进队列，从源头掐掉自激。"""

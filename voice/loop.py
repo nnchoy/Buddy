@@ -46,10 +46,13 @@ class VoiceLoop:
         self.energy_ratio = float(vcfg.get("energy_ratio", 2.2))
         self.min_threshold = float(vcfg.get("min_threshold", 450))
         self.max_threshold = float(vcfg.get("max_threshold", 1200))
-        self.silence_ms = int(vcfg.get("silence_ms", 600))
-        self.continuation_ms = int(vcfg.get("continuation_ms", 400))
-        self.min_speech_ms = int(vcfg.get("min_speech_ms", 350))
-        self.preroll_ms = int(vcfg.get("preroll_ms", 300))
+        self.silence_ms = int(vcfg.get("silence_ms", 900))
+        self.continuation_ms = int(vcfg.get("continuation_ms", 500))
+        self.min_speech_ms = int(vcfg.get("min_speech_ms", 400))
+        self.preroll_ms = int(vcfg.get("preroll_ms", 600))
+        # 收尾只保留这么多毫秒尾部静音。之前把 900+400ms 静音全塞进音频，
+        # 导致时长被稀释、截断判定约 13% 误报（2026-12-14 实测），也拖慢 ASR。
+        self.tail_keep_ms = int(vcfg.get("tail_keep_ms", 250))
         self.max_utterance_s = float(vcfg.get("max_utterance_s", 20))
         self.noise_alpha = float(vcfg.get("noise_floor_alpha", 0.05))
         self.trigger_chunks = max(2, int(vcfg.get("trigger_chunks", 3)))
@@ -61,6 +64,23 @@ class VoiceLoop:
         self.clarify_min_s = float(ccfg.get("min_utterance_s", 1.8))
         self.clarify_ratio = float(ccfg.get("min_chars_per_s", 2.5))
         self.clarify_max_chars = int(ccfg.get("max_chars", 12))
+
+        # 语义续说：ASR 结果看着像半句话（逗号结尾、"然后/就是…"收尾等）时
+        # 不抢着答，先安静再等一小段；用户接着说就合并重识别。
+        fcfg = cfg.get("followup", {}) if isinstance(cfg.get("followup"), dict) else {}
+        self.followup_enabled = bool(fcfg.get("enabled", True))
+        self.followup_wait_ms = int(fcfg.get("wait_ms", 1200))
+        self.followup_min_chars = int(fcfg.get("min_chars", 8))
+
+        # 说了话却被 ASR 丢弃（短噪声/幻觉）时给一句口头反馈，且限频，
+        # 免得连续误触发时一直“抢话”。
+        fbcfg = cfg.get("feedback", {}) if isinstance(cfg.get("feedback"), dict) else {}
+        self.feedback_enabled = bool(fbcfg.get("enabled", True))
+        self.feedback_min_s = float(fbcfg.get("min_speech_s", 0.8))
+        self.feedback_cooldown_s = float(fbcfg.get("cooldown_s", 6.0))
+        self._last_notice_at = 0.0
+        self._last_span_s = 0.0
+        self._last_voiced_s = 0.0
 
         self.state_name = "idle"
         self.running = False
@@ -178,12 +198,19 @@ class VoiceLoop:
             await self.stop()
 
     # ==================== VAD 分段 ====================
-    async def _capture_utterance(self) -> np.ndarray | None:
+    async def _capture_utterance(self, wait_trigger_ms: int | None = None) -> np.ndarray | None:
+        """采一句话。
+
+        wait_trigger_ms 非空时只在这段时间内等"开口"，没等到就直接返回 None
+        （用于语义续说：先安静等一小段看用户是否接着说）。
+        """
         chunk_ms = self.mic.chunk_ms
         preroll_chunks = max(1, self.preroll_ms // chunk_ms)
         silence_chunks = max(1, self.silence_ms // chunk_ms)
         min_speech_chunks = max(1, self.min_speech_ms // chunk_ms)
         max_chunks = int(self.max_utterance_s * 1000 / chunk_ms)
+        deadline = (time.monotonic() + wait_trigger_ms / 1000.0) if wait_trigger_ms else None
+        self._interrupted = False      # 每次重新监听都清掉上次的打断/让话标记
 
         preroll: list[np.ndarray] = []
         speech: list[np.ndarray] = []
@@ -192,8 +219,10 @@ class VoiceLoop:
         triggered = False
 
         while self.running:
-            frame = await self.mic.read(timeout=0.5)
+            frame = await self.mic.read(timeout=0.05 if deadline is not None else 0.5)
             if frame is None:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
                 continue
             if self.mic._muted:            # 播放期间不参与判定
                 continue
@@ -223,6 +252,8 @@ class VoiceLoop:
                     # 噪声底慢速跟随，只在不说话时更新
                     self._noise_floor = ((1 - self.noise_alpha) * self._noise_floor
                                          + self.noise_alpha * rms)
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
                 continue
 
             # 说话中
@@ -263,15 +294,27 @@ class VoiceLoop:
         if not triggered:
             return None
 
-        voiced_chunks = sum(1 for f in speech
-                            if float(np.sqrt(np.mean(f.astype(np.float32) ** 2))) > self.min_threshold)
-        if voiced_chunks < min_speech_chunks:
-            logger.debug("语音过短（%d 块），丢弃", voiced_chunks)
+        # 以"最后一个有声块"为准裁掉尾部静音：只留 tail_keep_ms 当收尾上下文。
+        # voiced 用实时阈值判定（噪声环境里也能拦住短促噪声）。
+        threshold = self.threshold()
+        flags = [float(np.sqrt(np.mean(f.astype(np.float32) ** 2))) > threshold
+                 for f in speech]
+        voiced_idx = [i for i, v in enumerate(flags) if v]
+        if len(voiced_idx) < min_speech_chunks:
+            logger.debug("语音过短（%d 块），丢弃", len(voiced_idx))
             return None
+        first_v, last_v = voiced_idx[0], voiced_idx[-1]
+        tail_chunks = max(1, int(round(self.tail_keep_ms / chunk_ms)))
+        speech = speech[: min(len(speech), last_v + 1 + tail_chunks)]
 
         raw = np.concatenate(speech)
         audio = to_16k_float(raw, self.mic.rate)
-        logger.info("捕获语音 %.2fs", len(audio) / 16000)
+        # 时长指标分开记：span = 首尾有声块跨度（含句内停顿），给截断判定用；
+        # 不再用 len(audio) 当"说了多久"，因为 audio 里还有前置缓冲和尾巴。
+        self._last_voiced_s = len(voiced_idx) * chunk_ms / 1000.0
+        self._last_span_s = (last_v - first_v + 1) * chunk_ms / 1000.0
+        logger.info("捕获语音 %.2fs（有效语音 %.2fs，尾部静音保留 %dms）",
+                    len(audio) / 16000, self._last_span_s, tail_chunks * chunk_ms)
         return audio
 
     # ==================== 一轮处理 ====================
@@ -279,30 +322,38 @@ class VoiceLoop:
         t0 = time.time()
         self._interrupted = False
         self._set_state("thinking")
+        span_s = getattr(self, "_last_span_s", 0.0) or len(audio) / 16000
 
         result = await self.asr.transcribe(audio)
         text = (result.get("text") or "").strip()
         asr_ms = result.get("ms", 0)
         if not text:
-            logger.info("ASR 无有效文本（%s），回到监听", result.get("filtered") or "空")
+            reason = result.get("filtered") or "空"
+            logger.info("ASR 无有效文本（%s），回到监听", reason)
+            await self._maybe_feedback(span_s, reason)
             self._set_state("listening")
             return
 
-        # 说了 1.8 秒只出 5 个字 → 大概率前半句被端点切断。直说没听清，
-        # 比拿半句话去猜要好：猜错一次就是"她不明白我的意思"。
-        duration_s = len(audio) / 16000
+        # 语义续说：看着像没说完就先别提笔作答，安静再等一会儿；
+        # 用户接着说就把两段拼起来重识别。这就是治"抢话"的关键一步。
+        text, audio, span_s, asr_ms = await self._maybe_extend(text, audio, span_s, asr_ms)
+
+        # 说了 1.8 秒（有效语音跨度）只出几个字 → 大概率前半句被端点切断。
+        # 只对"看起来没说完"的文本触发，避免把短句/慢性子误判成截断。
         compact = re.sub(r"[\s，。！？,.!?；;：:、]", "", text)
-        if (self.clarify_enabled and duration_s >= self.clarify_min_s
-                and len(compact) <= self.clarify_max_chars
-                and len(compact) / max(duration_s, 0.1) < self.clarify_ratio):
-            logger.info("疑似截断（%.1fs 只识别出 %d 字：%s），请用户重说",
-                        duration_s, len(compact), text)
+        if _should_clarify(text, span_s, enabled=self.clarify_enabled,
+                           min_utterance_s=self.clarify_min_s,
+                           min_chars_per_s=self.clarify_ratio,
+                           max_chars=self.clarify_max_chars):
+            logger.info("疑似截断（有效语音 %.1fs 只识别出 %d 字：%s），请用户重说",
+                        span_s, len(compact), text)
             await self._speak_notice("抱歉，我好像只听到后半句，你再说一遍？")
             self._set_state("listening")
             return
 
         logger.info("用户：%s (%.0fms)", text, asr_ms)
-        self.mic.flush()
+        # 注意：不在这里 flush 麦克风队列 —— 队列里可能是用户在思考/识别期间
+        # 接着说的话，留着给播报前检查，发现对方在说就让出本轮（防抢话）。
         self._turn_started_at = t0
         self._first_audio_ms = None
         self._sentence_buf = ""
@@ -312,7 +363,7 @@ class VoiceLoop:
         try:
             turn = await self.orch.send_text(
                 self.session_id, text, origin="voice",
-                extra={"asr_ms": asr_ms, "utterance_s": round(len(audio) / 16000, 2)})
+                extra={"asr_ms": asr_ms, "utterance_s": round(span_s, 2)})
         finally:
             if self._tts_queue is not None:
                 await self._tts_queue.put(None)
@@ -323,8 +374,9 @@ class VoiceLoop:
                     self._speaker_task.cancel()
                 self._speaker_task = None
 
-        self.mic.set_muted(False)
-        self.mic.flush()
+        if not self._interrupted:
+            self.mic.set_muted(False)
+            self.mic.flush()
         self.turns_done += 1
         # 首音指标在 send_text 返回后才产生，这里补写回轮次记录
         if self._first_audio_ms is not None:
@@ -332,6 +384,44 @@ class VoiceLoop:
             self.orch.store.finish_turn(turn, turn.status)
         self._set_state("listening")
         logger.info("本轮结束 state=%s 用时 %.1fs", turn.status, time.time() - t0)
+
+    async def _maybe_extend(self, text: str, audio: np.ndarray, span_s: float,
+                            asr_ms: float):
+        """ASR 结果像是半句话时，等一小段时间看用户是否接着说。
+
+        等到新语音就拼起来重识别一次；没等到就按原文继续。
+        """
+        if not (self.followup_enabled and span_s >= 0.4
+                and _looks_incomplete(text, self.followup_min_chars)):
+            return text, audio, span_s, asr_ms
+        logger.info("疑似没说完（%s），再等 %dms 看是否续说",
+                    text[-16:], self.followup_wait_ms)
+        extra = await self._capture_utterance(wait_trigger_ms=self.followup_wait_ms)
+        if extra is None or len(extra) < 1600:
+            return text, audio, span_s, asr_ms
+        extra_span = getattr(self, "_last_span_s", len(extra) / 16000)
+        gap = np.zeros(int(16000 * 0.2), dtype=np.float32)
+        merged = np.concatenate([audio, gap, extra])
+        res2 = await self.asr.transcribe(merged)
+        new_text = (res2.get("text") or "").strip()
+        if not new_text:
+            return text, audio, span_s, asr_ms
+        logger.info("续说合并：%.1fs + %.1fs -> %s", span_s, extra_span, new_text[:60])
+        return new_text, merged, span_s + 0.2 + extra_span, asr_ms + res2.get("ms", 0)
+
+    async def _maybe_feedback(self, span_s: float, reason: str) -> None:
+        """说了话却没有可用文本：给一句口头提示（带冷却，不连续抢话）。"""
+        if not self.feedback_enabled or reason == "too_short":
+            return
+        if span_s < self.feedback_min_s:
+            return
+        now = time.time()
+        if now - self._last_notice_at < self.feedback_cooldown_s:
+            logger.info("ASR 无结果但冷却中，不重复提示")
+            return
+        self._last_notice_at = now
+        logger.info("ASR 无结果（%s）但有效语音 %.2fs，提示重说", reason, span_s)
+        await self._speak_notice("没听清，你再说一遍？")
 
     async def _speak_notice(self, text: str) -> None:
         """只播一句话，不进编排器（用于"没听清，再说一遍"这类系统提示）。"""
@@ -351,7 +441,8 @@ class VoiceLoop:
         finally:
             self._speaker_task = None
             self.mic.set_muted(False)
-            self.mic.flush()
+            if not self._interrupted:
+                self.mic.flush()
 
     # ==================== 事件 → 分句 → TTS 队列 ====================
     def _on_event(self, event: Event) -> None:
@@ -438,6 +529,12 @@ class VoiceLoop:
     async def _play_chunk(self, sr: int, data, text: str) -> None:
         if self._interrupted:
             return
+        # 防抢话：第一句播报出去之前，看看从采集结束到现在的麦克风队列里
+        # 用户是不是又在说话。在说就把本轮让出去，队列里的语音留到下一轮。
+        if self._first_audio_ms is None and self._pending_user_speech():
+            logger.info("准备播报时发现用户还在说话，让出本轮（不抢话）")
+            self.interrupt(keep_audio=True)
+            return
         if self._first_audio_ms is None:
             self._first_audio_ms = round((time.time() - self._turn_started_at) * 1000, 1)
             task = self.orch.active_task(self.session_id)
@@ -459,14 +556,28 @@ class VoiceLoop:
             self.mic.flush()
 
     # ==================== 打断 ====================
-    def interrupt(self) -> None:
-        """热键/接口触发的 barge-in：停播 → 清队列 → 取消任务 → 回到监听。"""
+    def _pending_user_speech(self) -> bool:
+        fn = getattr(self.mic, "pending_voiced_chunks", None)
+        if fn is None:
+            return False
+        try:
+            return fn(self.threshold()) >= self.trigger_chunks
+        except Exception:
+            return False
+
+    def interrupt(self, keep_audio: bool = False) -> None:
+        """热键/接口触发的 barge-in：停播 → 清队列 → 取消任务 → 回到监听。
+
+        keep_audio=True 时不清麦克风队列（队列里是用户正在说的话，
+        要留给下一轮采集，否则"让话"会让掉用户这半句）。
+        """
         logger.info("用户打断")
         self._interrupted = True
         self.player.stop()
         self._drain_tts()
         self.mic.set_muted(False)
-        self.mic.flush()
+        if not keep_audio:
+            self.mic.flush()
         asyncio.create_task(self.orch.cancel(self.session_id, "barge-in"))
         self._set_state("listening")
 
@@ -516,6 +627,67 @@ def _extract_sentences(text: str, final: bool = False) -> tuple[list[str], str]:
 
 
 _SPEAK_FILTER = re.compile(r"[*#`>_~\[\]\(\)]|^\s*[-•]\s*", re.M)
+
+# ==================== 语义续说 / 截断判定 ====================
+
+_SENTENCE_FINAL = ("。", "！", "？", "!", "?")
+_ELLIPSIS = ("…", "...", "——", "--")
+# 这些收尾词说明话还没讲完：逗号/顿号/冒号，或者吊在连接词/口头语上
+_TRAILING_CUES = (
+    "，", ",", "、", "：", ":", "；", ";",
+    "然后", "就是", "因为", "所以", "但是", "不过", "而且", "还有", "那个", "这个",
+    "比如说", "比如", "如果", "虽然", "或者", "以及", "接着", "另外", "同时", "并且",
+    "的时候", "我想", "我想要", "我觉得", "麻烦你", "请你", "帮我", "能不能",
+    "也就是说", "换句话说", "然后呢", "还有呢", "再就是", "吧,",
+)
+
+
+def _ends_sentence(text: str) -> bool:
+    """文本是否以完整句末标点收尾（省略号不算说完）。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if t.endswith(_ELLIPSIS):
+        return False
+    return t.endswith(_SENTENCE_FINAL) or (t.endswith(".") and not t.endswith(".."))
+
+
+def _looks_incomplete(text: str, min_chars: int = 8) -> bool:
+    """ASR 文本看起来像半句话 → 值得等一小段看用户是否接着说。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if t.endswith(_ELLIPSIS):
+        return True
+    if _ends_sentence(t):
+        return False
+    if t.endswith(_TRAILING_CUES):
+        return True
+    # Whisper 一般会给完整句子加标点；没有任何句末标点且句子不短时，
+    # 很可能是被端点切在了半句上。
+    core = re.sub(r"[\s，。！？,.!?；;：:、]", "", t)
+    return len(core) >= min_chars
+
+
+def _should_clarify(text: str, span_s: float, *, enabled: bool = True,
+                    min_utterance_s: float = 1.8, min_chars_per_s: float = 2.5,
+                    max_chars: int = 12) -> bool:
+    """是否该请用户重说（而不是拿半句话去猜）。
+
+    三个条件同时成立才触发：时长够、字数少、语速慢得离谱；并且文本
+    看起来没说完（已经有句号/问号收尾的短句不判截断）。
+    """
+    if not enabled:
+        return False
+    t = (text or "").strip()
+    if not t or span_s < min_utterance_s:
+        return False
+    if _ends_sentence(t):
+        return False
+    compact = re.sub(r"[\s，。！？,.!?；;：:、]", "", t)
+    if len(compact) > max_chars:
+        return False
+    return len(compact) / max(span_s, 0.1) < min_chars_per_s
 
 
 def _clean_for_speech(text: str) -> str:

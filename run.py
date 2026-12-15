@@ -114,6 +114,15 @@ async def build_and_run(args) -> None:
     tts_adapter = TTSAdapter(tts_cfg)
     asr_adapter = WhisperAdapter(cfg.get("asr", {}))
 
+    async def _warm_asr() -> None:
+        try:
+            await asr_adapter.ensure_loaded()
+        except Exception as e:
+            logger.warning("ASR 预加载失败（首句时会再试）: %s: %s", type(e).__name__, e)
+
+    if not args.mock:
+        asyncio.create_task(_warm_asr(), name="asr-warmup")
+
     if args.mock:
         registry.register(MockLLMPlugin(mode=args.mock_mode, delay=0.01))
         registry.register(MockToolPlugin())
@@ -151,7 +160,9 @@ async def build_and_run(args) -> None:
                         chunk_ms=int(cfg.get("audio", {}).get("chunk_ms", 30)))
         voice = VoiceLoop(orch, asr_adapter, tts_adapter, player, mic, bus,
                           {"vad": cfg.get("audio", {}).get("vad", {}),
-                           "clarify": cfg.get("clarify", {})}, session_id)
+                           "clarify": cfg.get("clarify", {}),
+                           "followup": cfg.get("followup", {}),
+                           "feedback": cfg.get("feedback", {})}, session_id)
 
     # ---------- API ----------
     stop_event = asyncio.Event()          # 提前建好，供界面「退出」按钮触发
